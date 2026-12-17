@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         国家智慧教育平台 · AI素养专区自动学习
 // @namespace    https://jiaoshi.smartedu.cn/
-// @version      1.0.0
-// @description  AI素养专区「学AI」课程自动完成：逐门课程、逐个视频快进到结尾，并同步学习记录。
+// @version      1.1.0
+// @description  AI素养专区「学AI」课程自动完成：先检查学习进度，只处理未完成课程和视频，再同步学习记录。
 // @author       SmartEDU Helper
 // @match        https://jiaoshi.smartedu.cn/jiaoshi/*
 // @match        http://jiaoshi.smartedu.cn/jiaoshi/*
@@ -37,6 +37,8 @@
     const VIDEO_PATH = '/jiaoshi/courseDetail';
     const CARD_SELECTOR = '[class*="index-module_card_"]';
     const DEFAULT_SPEED = 16;
+    const SCAN_CONCURRENCY = 4;
+    const SCAN_CACHE_TTL = 15 * 60 * 1000;
 
     function pageTypeOf(path) {
         const p = (path || location.pathname).replace(/\/+$/, '') || '/';
@@ -122,7 +124,8 @@
             updatedAt: 0,
             message: '',
             logs: [],
-            settings: { speed: DEFAULT_SPEED, seek: true, api: true },
+            settings: { speed: DEFAULT_SPEED, seek: true, api: true, checkScope: 'filter' },
+            scanInfo: null,
             lastSummary: null
         };
     }
@@ -142,6 +145,7 @@
         if (s.settings.speed !== 1 && s.settings.speed !== 2 && s.settings.speed !== 4 && s.settings.speed !== 8 && s.settings.speed !== 16) {
             s.settings.speed = DEFAULT_SPEED;
         }
+        if (s.settings.checkScope !== 'all') s.settings.checkScope = 'filter';
         if (s.running && (!s.current || !s.queue.length)) {
             s.running = false;
             s.paused = false;
@@ -159,6 +163,8 @@
     let apiWarningShown = false;
     let starting = false;
     let libraryCache = new Map();
+    let scanState = null;
+    let progressCache = null;
     let uiState = { collapsed: false, left: null, top: null };
     try {
         const u = JSON.parse(localStorage.getItem(UI_KEY) || 'null');
@@ -582,7 +588,7 @@
         };
     }
 
-    async function buildQueue(mode) {
+    async function buildCandidates(mode) {
         const visible = collectVisibleCourses();
         const libId = currentLibraryId(visible);
         const filters = selectedFilters();
@@ -621,9 +627,8 @@
             }
         }
 
-        const completeIds = new Set(visible.filter((x) => x.status === 'complete').map((x) => x.id));
-        let list = uniqueBy(source.filter((x) => x.unit_id && x.title), (x) => x.unit_id);
-        list = list.filter((x) => !completeIds.has(x.unit_id));
+        const visibleCompletedIds = new Set(visible.filter((x) => x.status === 'complete').map((x) => x.id));
+        const list = uniqueBy(source.filter((x) => x.unit_id && x.title), (x) => x.unit_id);
 
         const queue = list.map(makeQueueItem)
             .filter((x) => x.i)
@@ -633,7 +638,234 @@
                 if (ra !== rb) return ra - rb;
                 return a.t.localeCompare(b.t, 'zh-CN', { numeric: true });
             });
-        return { queue, visibleCount: visible.length, libraryCount: libraryData ? libraryData.items.length : 0, filters };
+        return {
+            queue,
+            visibleCompletedIds,
+            visibleCount: visible.length,
+            libraryCount: libraryData ? libraryData.items.length : 0,
+            filters
+        };
+    }
+
+    /* ============================================================
+     * 学习进度读取与扫描
+     * ============================================================ */
+    function parseProgressExt(record) {
+        if (!record) return null;
+        let ext = record.ext_info;
+        if (typeof ext === 'string') {
+            try { ext = JSON.parse(ext); } catch (e) { return null; }
+        }
+        return ext && typeof ext === 'object' ? ext : null;
+    }
+
+    function isProgressDone(value) {
+        if (value === true) return true;
+        const n = Number(value);
+        return Number.isFinite(n) && n >= 2;
+    }
+
+    function isVideoDoneInRecord(record, video) {
+        if (!record) return false;
+        const ext = parseProgressExt(record);
+        if (!ext) return false;
+        const activityMap = ext.activity_progress || {};
+        const resourceMap = ext.resource_progress || {};
+        const aid = video.activityId;
+        const rid = video.resourceId || video.id;
+        return isProgressDone(aid ? activityMap[aid] : null) || isProgressDone(rid ? resourceMap[rid] : null);
+    }
+
+    function recordLooksStarted(record) {
+        const ext = parseProgressExt(record);
+        if (!ext) return false;
+        const last = ext.last_learning_activity;
+        if (last && last.activity_id) return true;
+        for (const map of [ext.activity_progress, ext.resource_progress]) {
+            if (!map || typeof map !== 'object') continue;
+            for (const value of Object.values(map)) {
+                if (Number(value) > 0) return true;
+            }
+        }
+        return false;
+    }
+
+    function recordDisplayStatus(record) {
+        if (!record) return 'notStarted';
+        const raw = record.status;
+        const st = Number(raw);
+        if (st === 2) return 'complete';
+        if (st === 1) return 'learning';
+        if (st === 0 || raw === null || raw === undefined || Number.isNaN(st)) {
+            return recordLooksStarted(record) ? 'learning' : 'notStarted';
+        }
+        return 'unknown';
+    }
+
+    function makeScopeInfo(scope) {
+        const actual = scope === 'all' ? 'all' : 'filter';
+        const visible = collectVisibleCourses();
+        const libId = currentLibraryId(visible) || '';
+        const filterIds = selectedFilters().map((f) => f.value).filter(Boolean).sort();
+        return {
+            scope: actual,
+            libraryId: libId,
+            filterIds,
+            key: actual === 'all'
+                ? 'all|' + libId
+                : 'filter|' + libId + '|' + filterIds.join(',')
+        };
+    }
+
+    function canScanProgress() {
+        return !!state.settings.api && !apiBlocked && !!readAuthToken(true);
+    }
+
+    function makeScanInfo(scope, scan) {
+        return {
+            at: now(),
+            scope: scope === 'all' ? 'all' : 'filter',
+            total: scan.total,
+            completed: scan.completed,
+            learning: scan.learning,
+            notStarted: scan.notStarted,
+            unknown: scan.unknown,
+            pending: scan.queue.length
+        };
+    }
+
+    function scanSummaryText(info) {
+        if (!info) return '';
+        const parts = ['共 ' + info.total + ' 门', '已完成 ' + info.completed + ' 门'];
+        if (info.learning) parts.push('学习中 ' + info.learning + ' 门');
+        if (info.notStarted) parts.push('未开始 ' + info.notStarted + ' 门');
+        if (info.unknown) parts.push('未读取 ' + info.unknown + ' 门');
+        parts.push('待处理 ' + info.pending + ' 门');
+        return parts.join('，');
+    }
+
+    function shortScanInfo(info) {
+        if (!info) return '';
+        const parts = ['已完成 ' + info.completed];
+        if (info.learning) parts.push('学习中 ' + info.learning);
+        if (info.notStarted) parts.push('未开始 ' + info.notStarted);
+        if (info.unknown) parts.push('未读取 ' + info.unknown);
+        parts.push('待处理 ' + info.pending);
+        return parts.join(' · ');
+    }
+
+    function getFreshCheckCache(key) {
+        if (!progressCache) return null;
+        if (progressCache.key !== key) return null;
+        if (now() - progressCache.at > SCAN_CACHE_TTL) return null;
+        return progressCache;
+    }
+
+    async function scanCandidates(candidates, scope) {
+        const total = candidates.length;
+        const scan = {
+            active: true,
+            cancelled: false,
+            aborted: false,
+            total,
+            done: 0,
+            completed: 0,
+            learning: 0,
+            notStarted: 0,
+            unknown: 0
+        };
+        if (total === 0) {
+            return {
+                cancelled: false, aborted: false, total: 0,
+                completed: 0, learning: 0, notStarted: 0, unknown: 0, queue: []
+            };
+        }
+        if (!canScanProgress()) {
+            return {
+                unavailable: true, cancelled: false, aborted: false, total,
+                completed: 0, learning: 0, notStarted: 0, unknown: total,
+                queue: candidates.slice()
+            };
+        }
+
+        scanState = scan;
+        state.message = '正在检查学习进度…';
+        renderUI();
+
+        const results = new Array(total);
+        let cursor = 0;
+        const workerCount = Math.min(SCAN_CONCURRENCY, total);
+        const workers = [];
+        for (let w = 0; w < workerCount; w++) {
+            workers.push((async () => {
+                while (true) {
+                    if (scan.cancelled || scan.aborted) return;
+                    const idx = cursor++;
+                    if (idx >= total) return;
+                    const item = candidates[idx];
+                    let out = null;
+                    try {
+                        out = await apiGetStudyRecord(item.i);
+                    } catch (e) {
+                        out = { ok: false, error: String(e) };
+                    }
+                    if (scan.cancelled) return;
+                    let status = 'unknown';
+                    if (out && out.ok) {
+                        status = out.record ? recordDisplayStatus(out.record) : 'notStarted';
+                    } else {
+                        if (out && out.disabled) scan.aborted = true;
+                        if (apiBlocked) scan.aborted = true;
+                    }
+                    results[idx] = { item, status };
+                    if (status === 'complete') scan.completed++;
+                    else if (status === 'learning') scan.learning++;
+                    else if (status === 'notStarted') scan.notStarted++;
+                    else scan.unknown++;
+                    scan.done++;
+                }
+            })());
+        }
+        try {
+            await Promise.all(workers);
+        } finally {
+            scanState = null;
+        }
+
+        if (scan.cancelled) {
+            renderUI();
+            return { cancelled: true, total, completed: scan.completed, learning: scan.learning, notStarted: scan.notStarted, unknown: scan.unknown, queue: [] };
+        }
+
+        let completed = 0;
+        let learning = 0;
+        let notStarted = 0;
+        let unknown = 0;
+        const queue = [];
+        for (let i = 0; i < total; i++) {
+            const r = results[i];
+            const status = r ? r.status : 'unknown';
+            if (status === 'complete') {
+                completed++;
+            } else {
+                if (status === 'learning') learning++;
+                else if (status === 'notStarted') notStarted++;
+                else unknown++;
+                queue.push(candidates[i]);
+            }
+        }
+        renderUI();
+        return {
+            cancelled: false,
+            aborted: !!scan.aborted,
+            unavailable: false,
+            total,
+            completed,
+            learning,
+            notStarted,
+            unknown,
+            queue
+        };
     }
 
     /* ============================================================
@@ -848,6 +1080,8 @@
     }
 
     function finishRun() {
+        const preCheck = state.scanInfo;
+        const preCompleted = preCheck ? Number(preCheck.completed) || 0 : 0;
         const summary = {
             total: state.queue.length,
             done: state.done,
@@ -856,7 +1090,8 @@
             at: now(),
             single: !!state.single,
             listUrl: state.listUrl || '',
-            mode: state.mode || ''
+            mode: state.mode || '',
+            preCompleted
         };
         state.lastSummary = summary;
         state.running = false;
@@ -867,10 +1102,13 @@
         state.activities = [];
         state.videoIndex = 0;
         state.queue = [];
+        state.scanInfo = null;
         state.updatedAt = now();
-        state.message = summary.failures.length
+        const finishedText = summary.failures.length
             ? '处理结束：完成 ' + summary.done + '，跳过 ' + summary.skipped + '，未确认 ' + summary.failures.length
             : '全部处理完成：完成 ' + summary.done + '，跳过 ' + summary.skipped;
+        state.message = finishedText + (preCompleted > 0 ? '；开始前检查时已完成 ' + preCompleted + ' 门' : '');
+        progressCache = null;
         state.logs.push({ t: now(), m: state.message });
         if (state.logs.length > 12) state.logs.splice(0, state.logs.length - 12);
         workToken++;
@@ -902,17 +1140,25 @@
         state.skipped = 0;
         state.failures = [];
         state.lastSummary = null;
+        state.scanInfo = options.scanInfo || null;
         state.running = true;
         state.paused = false;
         state.phase = 'course';
         state.startedAt = now();
         state.updatedAt = now();
         state.logs = [];
-        state.message = '准备开始：' + queue.length + ' 门课程';
+        progressCache = null;
+        state.message = '准备开始：' + queue.length + ' 门未完成课程';
         apiBlocked = false;
         apiWarningShown = false;
         const auth = readAuthToken(true);
-        log((auth ? '已检测到登录状态，接口同步可用' : '未检测到接口令牌，将只依赖页面播放记录') + '；共 ' + queue.length + ' 门课程');
+        const prefix = options.apiUnavailable
+            ? '学习记录接口暂不可用，已按页面状态跳过已完成'
+            : (auth ? '已检测到登录状态，接口同步可用' : '未检测到接口令牌，将只依赖页面播放记录');
+        const preText = state.scanInfo && state.scanInfo.completed > 0
+            ? '（开始前检查时已完成 ' + state.scanInfo.completed + ' 门）'
+            : '';
+        log(prefix + '；共 ' + queue.length + ' 门待处理课程' + preText);
         saveState();
         currentQueueItem();
         renderUI();
@@ -930,8 +1176,10 @@
         state.videos = [];
         state.activities = [];
         state.videoIndex = 0;
+        state.scanInfo = null;
         state.message = '已停止';
         state.updatedAt = now();
+        progressCache = null;
         saveState();
         releaseVideoPlayback();
         renderUI();
@@ -1067,12 +1315,16 @@
             return;
         }
 
+        let progressRecord = null;
         if (state.settings.api && !apiBlocked) {
             const pre = await apiGetStudyRecord(item.i);
             if (!isActive(token)) return;
-            if (pre.ok && pre.record && Number(pre.record.status) === 2) {
-                skipCurrentCourse('接口记录已完成');
-                return;
+            if (pre.ok && pre.record) {
+                progressRecord = pre.record;
+                if (Number(pre.record.status) === 2) {
+                    skipCurrentCourse('接口记录已完成');
+                    return;
+                }
             }
             if (!pre.ok && pre.error && !pre.disabled) {
                 warnApiOnce('读取学习记录失败：' + pre.error);
@@ -1087,9 +1339,18 @@
             return;
         }
         if (!isActive(token)) return;
-        if (!structure.videos.length) {
+
+        const allVideos = structure.videos;
+        let pendingVideos = allVideos;
+        let skippedVideoCount = 0;
+        if (progressRecord && allVideos.length) {
+            pendingVideos = allVideos.filter((video) => !isVideoDoneInRecord(progressRecord, video));
+            skippedVideoCount = allVideos.length - pendingVideos.length;
+        }
+
+        if (!pendingVideos.length) {
             if (!state.settings.api) {
-                failCurrentCourse('该课程没有可播放的视频');
+                failCurrentCourse('该课程没有可处理的新视频');
                 return;
             }
             state.activities = structure.activities;
@@ -1097,16 +1358,28 @@
             state.videoIndex = 0;
             state.updatedAt = now();
             saveState();
-            log('该课程没有视频，尝试同步完成记录');
+            log(skippedVideoCount > 0
+                ? '课程内 ' + skippedVideoCount + ' 个视频已完成，同步课程完成状态'
+                : '该课程没有视频，尝试同步完成记录');
             const apiResult = await markCourseCompleteViaApi(item);
             if (!isActive(token)) return;
-            if (apiResult.ok) completeCurrentCourse('接口确认');
-            else failCurrentCourse('接口确认失败：' + (apiResult.error || '未知错误'));
+            if (apiResult.ok) {
+                completeCurrentCourse('接口确认');
+                return;
+            }
+            log('接口未确认完成，转到课程页验证：' + (apiResult.error || '未知原因'));
+            state.phase = 'verify';
+            state.verifyAttempts = 0;
+            state.updatedAt = now();
+            saveState();
+            await sleep(800);
+            if (!isActive(token)) return;
+            navigateTo(courseIndexUrl(item));
             return;
         }
 
         state.activities = structure.activities;
-        state.videos = structure.videos;
+        state.videos = pendingVideos;
         state.videoIndex = 0;
         state.verifyAttempts = 0;
         if (!item.l && structure.detail) {
@@ -1116,7 +1389,8 @@
         }
         state.updatedAt = now();
         saveState();
-        log('开始课程：' + (item.t || item.i) + '，共 ' + state.videos.length + ' 个视频');
+        log('开始课程：' + (item.t || item.i) + '，共 ' + pendingVideos.length + ' 个待处理视频' +
+            (skippedVideoCount > 0 ? '，已跳过 ' + skippedVideoCount + ' 个完成视频' : ''));
         gotoCurrentVideo();
     }
 
@@ -1380,6 +1654,159 @@
     /* ============================================================
      * 设置、开始、暂停
      * ============================================================ */
+    async function prepareQueueForScope(scope, useCache) {
+        const actual = scope === 'all' ? 'all' : 'filter';
+        const scopeInfo = makeScopeInfo(actual);
+
+        if (useCache) {
+            const cache = getFreshCheckCache(scopeInfo.key);
+            if (cache) {
+                return {
+                    queue: cache.queue.slice(),
+                    scanInfo: cache.scanInfo,
+                    candidateTotal: cache.candidateTotal,
+                    fromCache: true
+                };
+            }
+        }
+
+        progressCache = null;
+        state.scanInfo = null;
+        state.message = actual === 'all' ? '正在读取全部学AI课程…' : '正在读取当前筛选课程…';
+        saveState();
+        renderUI();
+
+        const built = await buildCandidates(actual);
+        if (built.error) return { error: built.error };
+        if (!built.queue.length) {
+            return { queue: [], emptyCandidates: true, candidateTotal: 0 };
+        }
+
+        if (!canScanProgress()) {
+            const queue = built.queue.filter((x) => !built.visibleCompletedIds.has(x.i));
+            return {
+                queue,
+                scanInfo: null,
+                candidateTotal: built.queue.length,
+                apiUnavailable: true,
+                visibleSkipped: built.queue.length - queue.length
+            };
+        }
+
+        state.message = '正在检查学习进度…';
+        saveState();
+        renderUI();
+        const scan = await scanCandidates(built.queue, actual);
+        if (scan.cancelled) return { cancelled: true };
+        if (scan.aborted || scan.unavailable) {
+            const queue = built.queue.filter((x) => !built.visibleCompletedIds.has(x.i));
+            return {
+                queue,
+                scanInfo: null,
+                candidateTotal: built.queue.length,
+                apiUnavailable: true,
+                aborted: true,
+                visibleSkipped: built.queue.length - queue.length
+            };
+        }
+
+        const scanInfo = makeScanInfo(actual, scan);
+        progressCache = {
+            key: scopeInfo.key,
+            at: now(),
+            queue: scan.queue.slice(),
+            scanInfo,
+            candidateTotal: built.queue.length
+        };
+        return {
+            queue: scan.queue,
+            scanInfo,
+            candidateTotal: built.queue.length,
+            fromCache: false
+        };
+    }
+
+    function cancelCurrentScan() {
+        if (!scanState || !scanState.active) return;
+        scanState.cancelled = true;
+        state.message = '正在取消进度检查…';
+        renderUI();
+    }
+
+    async function runProgressCheck() {
+        if (state.running || starting) return;
+        if (scanState && scanState.active) return;
+        if (!isLoggedIn()) {
+            state.message = '请先登录国家智慧教育平台后再检查进度';
+            saveState();
+            renderUI();
+            return;
+        }
+        if (!activeAiTab()) {
+            state.message = '请先切换到「AI素养专区 → 学AI」页面';
+            saveState();
+            renderUI();
+            return;
+        }
+        if (!state.settings.api) {
+            state.message = '请先勾选「接口同步记录」后再检查进度';
+            saveState();
+            renderUI();
+            return;
+        }
+        if (!readAuthToken(true)) {
+            state.message = '未读取到登录令牌，无法检查学习进度';
+            saveState();
+            renderUI();
+            return;
+        }
+
+        starting = true;
+        apiBlocked = false;
+        apiWarningShown = false;
+        renderUI();
+        try {
+            const scope = state.settings.checkScope === 'all' ? 'all' : 'filter';
+            const result = await prepareQueueForScope(scope, false);
+            if (result.cancelled) {
+                state.message = '已取消进度检查';
+                saveState();
+                renderUI();
+                return;
+            }
+            if (result.error) {
+                state.message = result.error;
+                saveState();
+                renderUI();
+                return;
+            }
+            if (result.apiUnavailable) {
+                state.message = '学习记录接口不可用，请确认登录状态后重试';
+                saveState();
+                renderUI();
+                return;
+            }
+            if (!result.scanInfo) {
+                state.message = '没有可检查的课程';
+                saveState();
+                renderUI();
+                return;
+            }
+            state.scanInfo = result.scanInfo;
+            state.message = '进度检查：' + scanSummaryText(result.scanInfo) +
+                (result.scanInfo.pending === 0 ? '；全部已完成，无需处理' : '');
+            log(state.message);
+        } catch (e) {
+            state.message = '进度检查失败：' + (e && e.message ? e.message : e);
+            console.error(e);
+            saveState();
+            renderUI();
+        } finally {
+            starting = false;
+            renderUI();
+        }
+    }
+
     async function startRun(kind) {
         if (state.running || starting) return;
         if (!isLoggedIn()) {
@@ -1389,6 +1816,8 @@
             return;
         }
         starting = true;
+        apiBlocked = false;
+        apiWarningShown = false;
         renderUI();
         try {
             if (kind === 'filter' || kind === 'all') {
@@ -1398,33 +1827,57 @@
                     renderUI();
                     return;
                 }
-                state.message = kind === 'all' ? '正在读取全部学AI课程…' : '正在读取当前筛选课程…';
-                renderUI();
-                const built = await buildQueue(kind);
-                if (built.error) {
-                    state.message = built.error;
+                const scope = kind === 'all' ? 'all' : 'filter';
+                const result = await prepareQueueForScope(scope, true);
+                if (result.cancelled) {
+                    state.message = '已取消进度检查，未开始任务';
                     saveState();
                     renderUI();
                     return;
                 }
-                if (!built.queue.length) {
-                    state.message = kind === 'all' ? '没有读取到可处理的课程' : '当前筛选中的课程均已完成';
+                if (result.error) {
+                    state.message = result.error;
                     saveState();
                     renderUI();
                     return;
                 }
-                if (built.queue.length > 20) {
-                    const ok = window.confirm('即将处理 ' + built.queue.length + ' 门课程，已完成的会自动跳过。\n任务会连续自动翻页并播放，建议保持页面打开。\n是否继续？');
+                if (result.scanInfo) state.scanInfo = result.scanInfo;
+                const queue = result.queue || [];
+                if (!queue.length) {
+                    if (result.scanInfo) {
+                        state.message = '进度检查：' + scanSummaryText(result.scanInfo) + '；当前范围无需处理';
+                        saveState();
+                    } else if (result.emptyCandidates) {
+                        state.message = '没有读取到可处理的课程';
+                        saveState();
+                    } else if (result.apiUnavailable) {
+                        state.message = '学习记录接口不可用，且页面可见课程均已完成';
+                        saveState();
+                    } else {
+                        state.message = '当前没有待处理课程';
+                        saveState();
+                    }
+                    renderUI();
+                    return;
+                }
+                if (queue.length > 20) {
+                    const checkText = result.scanInfo
+                        ? '进度检查完成：' + scanSummaryText(result.scanInfo) + '。\n'
+                        : (result.apiUnavailable ? '学习记录接口暂不可用，将按页面可见状态跳过已完成课程。\n' : '');
+                    const ok = window.confirm(checkText + '即将处理 ' + queue.length + ' 门未完成课程，脚本会自动逐个播放剩余视频。\n建议保持当前页面打开。是否继续？');
                     if (!ok) {
-                        state.message = '已取消';
+                        state.message = result.scanInfo ? '已取消开始，已保留进度检查结果' : '已取消开始';
+                        saveState();
                         renderUI();
                         return;
                     }
                 }
-                beginQueue(built.queue, {
+                beginQueue(queue, {
                     single: false,
                     listUrl: location.href,
-                    mode: kind
+                    mode: kind,
+                    scanInfo: result.scanInfo || null,
+                    apiUnavailable: !!result.apiUnavailable
                 });
                 return;
             }
@@ -1518,6 +1971,8 @@
         '#ash-root .ash-queue{font-weight:700;color:#1e62ec;font-size:12px;margin-bottom:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
         '#ash-root .ash-current{color:#374151;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
         '#ash-root .ash-status{color:#6b7280;font-size:11px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+        '#ash-root .ash-check{color:#4f6b99;font-size:11px;line-height:1.45;margin-top:4px;overflow-wrap:anywhere;}',
+        '#ash-root .ash-check[hidden]{display:none;}',
         '#ash-root .ash-bar{height:5px;border-radius:999px;background:#e7eefb;overflow:hidden;margin-top:7px;}',
         '#ash-root .ash-bar i{display:block;height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,#27c58b,#1e62ec);transition:width .3s ease;}',
         '#ash-root .ash-actions{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:9px;}',
@@ -1569,11 +2024,13 @@
                         '<div class="ash-queue" id="ash-queue">队列：等待开始</div>' +
                         '<div class="ash-current" id="ash-current">—</div>' +
                         '<div class="ash-status" id="ash-status">就绪</div>' +
+                        '<div class="ash-check" id="ash-check" hidden></div>' +
                         '<div class="ash-bar"><i id="ash-bar"></i></div>' +
                     '</div>' +
                     '<div class="ash-actions">' +
                         '<button class="ash-btn primary" type="button" data-ash="filter">完成当前筛选</button>' +
                         '<button class="ash-btn" type="button" data-ash="all">全部学AI课程</button>' +
+                        '<button class="ash-btn" type="button" data-ash="check">检查进度</button>' +
                         '<button class="ash-btn primary" type="button" data-ash="single">完成本课程</button>' +
                         '<button class="ash-btn warn" type="button" data-ash="pause">暂停</button>' +
                         '<button class="ash-btn danger" type="button" data-ash="stop">停止</button>' +
@@ -1583,7 +2040,8 @@
                     '<div class="ash-settings">' +
                         '<label title="页面内视频播放速度">倍速 <select id="ash-speed"><option value="16">16x</option><option value="8">8x</option><option value="4">4x</option><option value="2">2x</option><option value="1">1x</option></select></label>' +
                         '<label title="把进度条直接拖到结尾，再播放收尾"><input id="ash-seek" type="checkbox"> 直接跳到结尾</label>' +
-                        '<label title="用平台自己的学习记录接口同步完成状态"><input id="ash-api" type="checkbox"> 接口同步记录</label>' +
+                        '<label title="通过平台学习记录接口读取进度并同步完成状态"><input id="ash-api" type="checkbox"> 接口同步记录</label>' +
+                        '<label title="「检查进度」按钮要检查的范围"><span>检查范围</span><select id="ash-check-scope"><option value="filter">当前筛选</option><option value="all">全部学AI</option></select></label>' +
                     '</div>' +
                     '<div class="ash-logs" id="ash-logs"></div>' +
                 '</div>' +
@@ -1597,11 +2055,13 @@
         els.queue = root.querySelector('#ash-queue');
         els.current = root.querySelector('#ash-current');
         els.status = root.querySelector('#ash-status');
+        els.check = root.querySelector('#ash-check');
         els.bar = root.querySelector('#ash-bar');
         els.logs = root.querySelector('#ash-logs');
         els.speed = root.querySelector('#ash-speed');
         els.seek = root.querySelector('#ash-seek');
         els.api = root.querySelector('#ash-api');
+        els.checkScope = root.querySelector('#ash-check-scope');
         els.buttons = {};
         $$('[data-ash]', root).forEach((btn) => { els.buttons[btn.getAttribute('data-ash')] = btn; });
 
@@ -1617,6 +2077,12 @@
                 startRun('filter');
             } else if (act === 'all') {
                 startRun('all');
+            } else if (act === 'check') {
+                if (scanState && scanState.active) {
+                    cancelCurrentScan();
+                } else {
+                    runProgressCheck();
+                }
             } else if (act === 'single') {
                 startRun('single');
             } else if (act === 'pause') {
@@ -1643,8 +2109,20 @@
             state.settings.api = !!els.api.checked;
             apiBlocked = false;
             apiWarningShown = false;
+            progressCache = null;
+            state.scanInfo = null;
             saveState();
+            renderUI();
         });
+        if (els.checkScope) {
+            els.checkScope.addEventListener('change', () => {
+                state.settings.checkScope = els.checkScope.value === 'all' ? 'all' : 'filter';
+                progressCache = null;
+                state.scanInfo = null;
+                saveState();
+                renderUI();
+            });
+        }
 
         if (uiState.collapsed) root.classList.add('ash-collapsed');
         if (typeof uiState.left === 'number' && typeof uiState.top === 'number') {
@@ -1712,6 +2190,7 @@
         const onCourse = type === 'courseIndex' || type === 'courseDetail';
         const aiTab = onList && activeAiTab();
         const running = state.running;
+        const scanning = !!(scanState && scanState.active);
 
         if (els.hint) {
             let hint = '';
@@ -1727,16 +2206,21 @@
         };
         show('filter', onList && aiTab && !running);
         show('all', onList && aiTab && !running);
+        show('check', onList && aiTab && !running);
         show('single', onCourse && !running);
         show('pause', running);
         show('stop', running);
         show('return', !running && !!(state.lastSummary && state.lastSummary.listUrl));
         show('retry', !running && !!(state.lastSummary && state.lastSummary.failures && state.lastSummary.failures.length));
 
+        if (els.buttons.check) {
+            els.buttons.check.textContent = scanning ? '取消检查' : '检查进度';
+            els.buttons.check.disabled = running || (starting && !scanning);
+        }
         if (els.buttons.pause) els.buttons.pause.textContent = state.paused ? '继续' : '暂停';
         if (els.buttons.stop) els.buttons.stop.hidden = !running;
-        if (els.buttons.filter) els.buttons.filter.disabled = starting || running;
-        if (els.buttons.all) els.buttons.all.disabled = starting || running;
+        if (els.buttons.filter) els.buttons.filter.disabled = starting || running || scanning;
+        if (els.buttons.all) els.buttons.all.disabled = starting || running || scanning;
         if (els.buttons.single) els.buttons.single.disabled = starting || running;
         if (els.buttons.pause) els.buttons.pause.disabled = !running;
     }
@@ -1749,9 +2233,12 @@
         if (!els.queue) return;
 
         const running = state.running;
+        const scanning = !!(scanState && scanState.active);
         const summary = state.lastSummary;
         let queueText;
-        if (running) {
+        if (scanning) {
+            queueText = '进度检查中：' + scanState.done + '/' + scanState.total;
+        } else if (running) {
             queueText = '任务 ' + Math.min(state.index + 1, state.queue.length || 1) + '/' + (state.queue.length || 0) +
                 ' · 完成 ' + state.done + ' · 跳过 ' + state.skipped + ' · 未确认 ' + state.failures.length;
         } else if (summary) {
@@ -1763,7 +2250,9 @@
 
         const item = running ? state.queue[state.index] : null;
         let currentText = '';
-        if (running && item) {
+        if (scanning) {
+            currentText = '范围：' + (scanState.scope === 'all' ? '全部学AI' : '当前筛选') + ' · 读取学习记录';
+        } else if (running && item) {
             currentText = item.t || item.i || '';
             if (state.videos && state.videos.length) {
                 currentText += ' · 视频 ' + Math.min(state.videoIndex + 1, state.videos.length) + '/' + state.videos.length;
@@ -1776,12 +2265,35 @@
             currentText = fs.length ? '筛选：' + fs.map((x) => x.text).filter(Boolean).join(' / ') : '当前为全部课程';
         }
         els.current.textContent = currentText || '—';
-        els.status.textContent = state.message || (state.paused ? '已暂停' : running ? '运行中' : '就绪');
+        els.status.textContent = scanning
+            ? '正在检查学习进度，点击「取消检查」可停止'
+            : (state.message || (state.paused ? '已暂停' : running ? '运行中' : '就绪'));
 
-        const total = running ? (state.queue.length || 0) : (summary ? summary.total : 0);
-        const processed = running
-            ? state.done + state.skipped + state.failures.length
-            : (summary ? summary.done + summary.skipped + (summary.failures ? summary.failures.length : 0) : 0);
+        if (els.check) {
+            if (scanning) {
+                els.check.hidden = false;
+                els.check.textContent = '扫描中：已完成 ' + scanState.completed + ' · 学习中 ' + scanState.learning + ' · 未开始 ' + scanState.notStarted;
+                els.check.title = '正在读取学习记录';
+            } else if (state.scanInfo) {
+                els.check.hidden = false;
+                els.check.textContent = (running ? '开始前检查：' : '检查：') + shortScanInfo(state.scanInfo);
+                els.check.title = scanSummaryText(state.scanInfo) +
+                    (state.scanInfo.scope === 'all' ? '（全部学AI）' : '（当前筛选）');
+            } else {
+                els.check.hidden = true;
+                els.check.textContent = '';
+                els.check.title = '';
+            }
+        }
+
+        const total = scanning
+            ? (scanState.total || 0)
+            : (running ? (state.queue.length || 0) : (summary ? summary.total : 0));
+        const processed = scanning
+            ? (scanState.done || 0)
+            : (running
+                ? state.done + state.skipped + state.failures.length
+                : (summary ? summary.done + summary.skipped + (summary.failures ? summary.failures.length : 0) : 0));
         els.bar.style.width = total > 0 ? Math.min(100, Math.round(processed / total * 100)) + '%' : '0%';
 
         if (els.speed) {
@@ -1790,6 +2302,10 @@
         }
         if (els.seek) els.seek.checked = !!state.settings.seek;
         if (els.api) els.api.checked = !!state.settings.api;
+        if (els.checkScope) {
+            const scopeVal = state.settings.checkScope === 'all' ? 'all' : 'filter';
+            if (els.checkScope.value !== scopeVal) els.checkScope.value = scopeVal;
+        }
 
         if (els.logs) {
             const logs = Array.isArray(state.logs) ? state.logs.slice(-8) : [];
